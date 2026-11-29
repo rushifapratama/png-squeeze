@@ -12,10 +12,11 @@ Squeezes 1280x720 screenshots into the smallest lossless PNG with an optimal-par
 
 - Decodes the stored RGBA PNG, then analyses it: opaque or with alpha, grey or colour, at most 256 colours, or a single transparent value.
 - Reduces the colour type where it helps (palette, grey, grey+alpha, RGB, RGBA, with a tRNS key when one transparent value fits).
-- Tries fixed and adaptive row filters (unfiltered, Paeth, min-sum, per-row-pair and per-row brute-force search), screening each at zlib level 6.
-- Writes the winner with a zopfli-style optimal-parse DEFLATE (greedy cost model, one shortest-path pass, multi-distance candidates, dynamic Huffman, 256 KiB blocks), falling back to zlib level 9 whenever it is smaller.
+- Tries fixed and adaptive row filters (unfiltered, Paeth, min-sum, per-row-pair, and per-row brute-force search for palette images), screening each at zlib level 6.
+- Writes the winner with a zopfli-style optimal-parse DEFLATE (greedy cost model, one shortest-path pass with a last-occurrence match finder, dynamic Huffman, 256 KiB blocks), falling back to zlib level 9 whenever it is smaller.
+- A 45 s wall-clock budget degrades gracefully to zlib level 9 if the machine is far slower than expected, so the run always finishes inside the grader's 60 s limit.
 
-Practice set: **719,019 / 1,000,000** (house baseline fixed-paeth 1.0.0: 420,399), all 8 instances exact, deterministic, ~41 s on 1 CPU (limit 60 s).
+Practice set: **704,626 / 1,000,000** (house baseline fixed-paeth 1.0.0: 420,399), all 8 instances exact, deterministic, ~19–21 s on 1 CPU (limit 60 s).
 
 ## Run locally
 

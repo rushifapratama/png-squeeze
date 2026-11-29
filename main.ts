@@ -366,7 +366,7 @@ const SCREEN = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFA
 const FILTERS = Object.freeze({
   palette: Object.freeze([0]),
   paletteByLuminance: Object.freeze([0, 'minsum', 'brute']),
-  channels: Object.freeze([0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute']),
+  channels: Object.freeze([0, 1, 2, 3, 4, 'minsum', 'pairs']),
 });
 
 function formsOf(rgba) {
@@ -407,6 +407,7 @@ function screen(rgba, width, height) {
     const size = height * (width * form.bpp + 1);
     const chunks = chunkBytes(form);
     for (const choice of form.filters) {
+      if (best !== null && overBudget()) break;
       const data = filtered(form.samples, width, height, form.bpp, choice, spare !== null && spare.length === size ? spare : new Uint8Array(size));
       spare = null;
       const zlib = deflateSync(data, SCREEN);
@@ -424,8 +425,9 @@ function screen(rgba, width, height) {
  * zlib level 9 as a fallback whenever it writes fewer bytes. */
 function squeezePng(rgba, width, height) {
   const { form, data } = screen(rgba, width, height);
+  const opt = deflateOptimal(data);
   const tries = [
-    deflateOptimal(data),
+    ...(opt !== null ? [opt] : []),
     deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }),
     deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }),
     deflateSync(data, { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }),
@@ -631,20 +633,18 @@ class BitWriter {
 }
 
 // --- Optimal parse of one block ---
-function optimalParse(data, start, end, litLen, distLen, maxChain) {
+function optimalParse(data, start, end, litLen, distLen) {
   const n = end - start;
   const cost = new Float64Array(n + 1).fill(Infinity);
   const choiceLen = new Int16Array(n + 1); // 0 = literal, else match length
   const choiceDist = new Int32Array(n + 1);
   cost[0] = 0;
-  // Hash chains over 3-byte sequences.
-  const head = new Int32Array(65536).fill(-1);
-  const prev = new Int32Array(n).fill(-1);
+  // Last-occurrence table over 3-byte sequences: one candidate per position.
+  const last = new Int32Array(65536).fill(-1);
   const hashAt = (i) => {
     const v = (data[start + i] << 16) ^ (data[start + i + 1] << 8) ^ data[start + i + 2];
     return ((Math.imul(v, 2654435761) >>> 16) & 0xffff);
   };
-  // Cost of a literal / length symbol / distance symbol under the model.
   const litCost = new Float64Array(288);
   for (let i = 0; i < 288; i++) litCost[i] = litLen[i] === 0 ? 15 : litLen[i];
   const lenCost = new Float64Array(29);
@@ -658,72 +658,35 @@ function optimalParse(data, start, end, litLen, distLen, maxChain) {
   for (let i = 0; i < n; i++) {
     const c0 = cost[i];
     if (c0 === Infinity) continue;
-    // Literal transition.
     const lit = c0 + litCost[data[start + i]];
     if (lit < cost[i + 1]) {
       cost[i + 1] = lit;
       choiceLen[i + 1] = 0;
     }
-    if (i + 3 > n) {
-      // No match possible; still insert the position for completeness.
-      if (i + 2 < n) {
-        const h = hashAt(i);
-        prev[i] = head[h];
-        head[h] = i;
-      }
-      continue;
-    }
-    // Longest match search over the chain, best per distance bucket
-    // (a shorter match at a cheap distance often beats the longest at a far one).
+    if (i + 3 > n) continue;
     const h = hashAt(i);
-    let bestLen = 2;
-    let bestDist = 0;
-    const bLen = [2, 2, 2];
-    const bDist = [0, 0, 0];
-    let chain = maxChain;
-    let p = head[h];
-    const maxLen = Math.min(258, n - i);
-    while (p !== -1 && chain-- > 0) {
-      const dist = i - p;
-      if (dist > 32768) break;
-      // Compare the match; bail at the first differing byte.
-      let l = 0;
-      const lim = Math.min(maxLen, n - p);
-      while (l < lim && data[start + p + l] === data[start + i + l]) l++;
-      if (l > bestLen) {
-        bestLen = l;
-        bestDist = dist;
-        if (l >= maxLen) break;
-        if (l >= 32) chain = Math.min(chain, 8); // good match: stop searching soon
-      }
-      const b = dist <= 256 ? 0 : dist <= 4096 ? 1 : 2;
-      if (l > bLen[b]) { bLen[b] = l; bDist[b] = dist; }
-      p = prev[p];
-    }
-    // Insert this position into the chain.
-    prev[i] = head[h];
-    head[h] = i;
-    if (bestLen < 3) continue;
-    const cands = [[bestLen, bestDist]];
-    for (let b = 0; b < 3; b++) {
-      if (bLen[b] >= 3 && bDist[b] !== bestDist) cands.push([bLen[b], bDist[b]]);
-    }
-    for (const [bl, bd] of cands) {
-      const dc = distCost[DIST_SYM[bd]];
-      const trial = TRIALS[bl];
-      for (let k = 0; k < trial.length; k++) {
-        const l = trial[k];
-        const cc = c0 + lenCost[LEN_SYM[l]] + dc;
-        if (cc < cost[i + l]) {
-          cost[i + l] = cc;
-          choiceLen[i + l] = l;
-          choiceDist[i + l] = bd;
-        }
+    const p = last[h];
+    last[h] = i;
+    if (p === -1) continue;
+    const dist = i - p;
+    if (dist > 32768) continue;
+    const maxLen = Math.min(258, n - i, n - p);
+    let l = 0;
+    while (l < maxLen && data[start + p + l] === data[start + i + l]) l++;
+    if (l < 3) continue;
+    const dc = distCost[DIST_SYM[dist]];
+    const trial = TRIALS[l];
+    for (let k = 0; k < trial.length; k++) {
+      const len = trial[k];
+      const cc = c0 + lenCost[LEN_SYM[len]] + dc;
+      if (cc < cost[i + len]) {
+        cost[i + len] = cc;
+        choiceLen[i + len] = len;
+        choiceDist[i + len] = dist;
       }
     }
   }
-  // Backtrack into tokens.
-  const tokens = []; // {lit} or {len, dist}
+  const tokens = [];
   let i = n;
   while (i > 0) {
     const l = choiceLen[i];
@@ -952,13 +915,14 @@ function deflateOptimal(data) {
   const bw = new BitWriter();
   let at = 0;
   while (at < data.length) {
+    if (overBudget()) return null;
     const end = Math.min(data.length, at + BLOCK);
     const last = end === data.length;
     const greedy = greedyParse(data, at, end, 128);
     const { litFreq, distFreq } = countTokens(greedy);
     const litLen = huffmanLengths(litFreq, 15);
     const distLen = huffmanLengths(distFreq, 15);
-    const tokens = optimalParse(data, at, end, litLen, distLen, 128);
+    const tokens = optimalParse(data, at, end, litLen, distLen);
     emitBlock(bw, tokens, last);
     at = end;
   }
@@ -972,6 +936,29 @@ function deflateOptimal(data) {
 }
 
 // ---------------------------------------------------------------- main
+// Wall-clock budget (the grader allows 60 s): the fast path finishes in ~20 s on
+// one vCPU, so this guard only fires on a far slower machine or a pathological
+// input. When it fires the program degrades gracefully to zlib level 9, so it
+// still writes a valid smallest-effort PNG for every instance instead of timing
+// out. On a normal run it never fires, so two runs stay byte-identical.
+const T0 = Date.now();
+const BUDGET_MS = 45000;
+const overBudget = () => Date.now() - T0 > BUDGET_MS;
+
+/** Cheapest valid path for an image when the budget is already spent:
+ * first form, fixed filter 4, zlib level 9. */
+function squeezeFast(rgba, width, height) {
+  const form = formsOf(rgba)[0];
+  const data = filtered(form.samples, width, height, form.bpp, 4);
+  const idat = deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
+  const chunks = [['IHDR', ihdrOf(width, height, form.colourType)]];
+  if (form.plte !== null) chunks.push(['PLTE', form.plte]);
+  if (form.trns !== null) chunks.push(['tRNS', form.trns]);
+  chunks.push(['IDAT', new Uint8Array(idat)]);
+  chunks.push(['IEND', new Uint8Array(0)]);
+  return pngOf(chunks);
+}
+
 // Outputs must be readable by every user (the grader collects them as another user):
 // files 0644, directories 0755, whatever the umask is.
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -981,7 +968,7 @@ for (const id of readdirSync(I).sort()) {
   const dir = join(O, id);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'image.png');
-  writeFileSync(file, squeezePng(image.rgba, image.width, image.height));
+  writeFileSync(file, overBudget() ? squeezeFast(image.rgba, image.width, image.height) : squeezePng(image.rgba, image.width, image.height));
   chmodSync(file, 0o644);
   chmodSync(dir, 0o755);
 }
